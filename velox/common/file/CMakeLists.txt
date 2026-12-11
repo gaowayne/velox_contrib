@@ -43,6 +43,33 @@ velox_link_libraries(
   PRIVATE velox_buffer velox_common_base velox_memory fmt::fmt glog::glog
 )
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  include(CheckCXXSourceCompiles)
+  check_cxx_source_compiles(
+    [[
+    #include <fcntl.h>
+    #include <linux/fs.h>
+    #include <sys/stat.h>
+    #include <sys/uio.h>
+    int main() {
+      struct statx st {};
+      struct iovec v {};
+      if (statx(0, "", AT_EMPTY_PATH, STATX_WRITE_ATOMIC | STATX_DIOALIGN, &st) ||
+          !(st.stx_attributes & STATX_ATTR_WRITE_ATOMIC) || !st.stx_atomic_write_unit_min ||
+          !st.stx_atomic_write_unit_max || !st.stx_atomic_write_segments_max ||
+          !st.stx_dio_mem_align || !st.stx_dio_offset_align) {
+        return 1;
+      }
+      return pwritev2(0, &v, 1, 0, RWF_ATOMIC | RWF_SYNC) < 0;
+    }
+    ]]
+    VELOX_HAVE_LINUX_ATOMIC_WRITE
+  )
+  if(VELOX_HAVE_LINUX_ATOMIC_WRITE)
+    velox_compile_definitions(velox_file PRIVATE VELOX_HAVE_LINUX_ATOMIC_WRITE=1)
+  endif()
+endif()
+
 if(${VELOX_BUILD_TESTING} OR ${VELOX_BUILD_TEST_UTILS})
   add_subdirectory(tests)
 endif()

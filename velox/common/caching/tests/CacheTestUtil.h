@@ -119,14 +119,17 @@ class SsdCacheTestHelper {
     }
   }
 
-  /// Returns the total size of eviction log files.
-  uint64_t totalEvictionLogFilesSize() {
-    uint64_t size = 0;
+  uint64_t numLoggedRegions() {
+    uint64_t count = 0;
     for (auto& file : ssdCache_->files_) {
-      std::filesystem::path p{file->evictLogFilePath()};
-      size += std::filesystem::file_size(p);
+      std::shared_lock<std::shared_mutex> lock(file->mutex_);
+      if (file->evictionLog_) {
+        for (int32_t i = 0; i < file->numRegions_; ++i) {
+          count += file->evictionLog_->contains(i);
+        }
+      }
     }
-    return size;
+    return count;
   }
 
  private:

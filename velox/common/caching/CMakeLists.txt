@@ -21,6 +21,7 @@ velox_add_library(
   FileProperties.cpp
   ScanTracker.cpp
   SsdCache.cpp
+  SsdEvictionLog.cpp
   SsdFile.cpp
   SsdFileTracker.cpp
   StringIdMap.cpp
@@ -33,6 +34,7 @@ velox_add_library(
   FileProperties.h
   ScanTracker.h
   SsdCache.h
+  SsdEvictionLog.h
   SsdFile.h
   SsdFileTracker.h
   StringIdMap.h

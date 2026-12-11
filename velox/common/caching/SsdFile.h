@@ -20,6 +20,7 @@
 #include <shared_mutex>
 
 #include "velox/common/caching/AsyncDataCache.h"
+#include "velox/common/caching/SsdEvictionLog.h"
 #include "velox/common/caching/SsdFileTracker.h"
 #include "velox/common/file/File.h"
 #include "velox/common/file/FileInputStream.h"
@@ -315,6 +316,7 @@ class SsdFile {
   enum class State : uint8_t {
     kActive,
     kNoSpace,
+    kCheckpointError,
   };
 
   static constexpr uint64_t kRegionSize = 1 << 26; // 64MB
@@ -382,8 +384,8 @@ class SsdFile {
   /// silently returns if not.
   void checkpoint(bool force = false);
 
-  /// Deletes checkpoint files. If 'keepLog' is true, truncates and syncs the
-  /// eviction log and leaves this open.
+  /// Retires the checkpoint durably. If 'keepLog' is true, resets the log
+  /// and keeps both writers open; otherwise disables checkpointing.
   void deleteCheckpoint(bool keepLog = false);
 
   /// Returns the SSD file path.
@@ -444,7 +446,7 @@ class SsdFile {
   // The first 4 bytes of a checkpoint file contains version string to indicate
   // if checksum write is enabled or not.
   std::string checkpointVersion() const {
-    return checksumEnabled_ ? "CPT2" : "CPT1";
+    return checksumEnabled_ ? "CPT4" : "CPT3";
   }
 
   // Increments the pin count of the region of 'offset'. Caller must hold
@@ -467,6 +469,9 @@ class SsdFile {
   // 'regionIndices'.
   void clearRegionEntriesLocked(const std::vector<int32_t>& regions);
 
+  void resetEntriesLocked();
+  void deleteCheckpointLocked(bool keepLog);
+
   // Clears one or more  regions for accommodating new entries. The regions are
   // added to 'writableRegions_'. Returns true if regions could be cleared.
   bool growOrEvictLocked();
@@ -477,8 +482,8 @@ class SsdFile {
   // Verifies that 'entry' has the data at 'run'.
   void verifyWrite(AsyncDataCacheEntry& entry, SsdRun run);
 
-  // Reads a checkpoint file and sets 'this' accordingly if read succeeds. A
-  // failed read deletes the checkpoint and leaves the truncated log open.
+  // Reads a checkpoint together with its matching eviction epoch. On
+  // failure initializeCheckpoint() durably retires it before starting cold.
   void readCheckpoint();
 
   // Logs an error message, deletes the checkpoint and stop making new
@@ -496,9 +501,8 @@ class SsdFile {
   // succeeds; otherwise, log the error and return false.
   bool write(int64_t offset, int64_t length, const std::vector<iovec>& iovecs);
 
-  // Synchronously logs that 'regions' are no longer valid in a possibly
-  // existing checkpoint.
-  void logEviction(std::vector<int32_t>& regions);
+  // The caller must not recycle these regions unless this succeeds.
+  [[nodiscard]] bool logEviction(const std::vector<int32_t>& regions);
 
   // Computes the checksum of data in cache 'entry'.
   uint32_t checksumEntry(const AsyncDataCacheEntry& entry) const;
@@ -514,7 +518,7 @@ class SsdFile {
       return false;
     }
     // Once no SSD space, skip the subsequent checkpointing.
-    if (state_.load() == State::kNoSpace) {
+    if (state_.load() != State::kActive) {
       return false;
     }
     return force || (bytesAfterCheckpoint_ >= checkpointIntervalBytes_);
@@ -583,7 +587,7 @@ class SsdFile {
   // Returns true if checksum write is enabled for the given version.
   static bool isChecksumEnabledOnCheckpointVersion(
       const std::string& checkpointVersion) {
-    return checkpointVersion == "CPT2";
+    return checkpointVersion == "CPT4";
   }
 
   static constexpr const char* kLogExtension = ".log";
@@ -660,6 +664,7 @@ class SsdFile {
 
   // WriteFile for evict log file.
   std::unique_ptr<WriteFile> evictLogWriteFile_;
+  std::unique_ptr<SsdEvictionLog> evictionLog_;
 
   // WriteFile for checkpoint file.
   std::unique_ptr<WriteFile> checkpointWriteFile_;
@@ -669,13 +674,10 @@ class SsdFile {
 
   // Checkpoint after every 'checkpointIntervalBytes_' written into this file. 0
   // means no checkpointing. This is set to 0 if checkpointing fails.
-  int64_t checkpointIntervalBytes_{0};
+  std::atomic<int64_t> checkpointIntervalBytes_{0};
 
   // Count of bytes written after last checkpoint.
   std::atomic<uint64_t> bytesAfterCheckpoint_{0};
-
-  // True if there was an error with checkpoint and the checkpoint was deleted.
-  bool checkpointDeleted_{false};
 
   // Used for checkpoint buffer and is only set during the checkpoint write.
   void* checkpointBuffer_ = nullptr;

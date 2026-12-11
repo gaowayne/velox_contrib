@@ -91,7 +91,9 @@ class SsdCache {
     }
   };
 
-  /// Constructs a cache with backing files at path 'filePrefix'.<ordinal>.
+  /// Constructs a cache with backing files at path <filePrefix><ordinal>.v2.
+  /// The versioned data namespace prevents legacy binaries from overwriting
+  /// bytes still referenced by this checkpoint format (and vice versa).
   /// <ordinal> ranges from 0 to 'numShards' - 1.
   /// 'maxBytes' is the total capacity of the cache. This is rounded up to the
   /// next multiple of kRegionSize * 'numShards'. This means that all the shards

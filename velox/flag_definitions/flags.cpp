@@ -123,6 +123,11 @@ DEFINE_int32(
 DEFINE_bool(velox_ssd_odirect, true, "Use O_DIRECT for SSD cache IO");
 
 DEFINE_bool(
+    velox_ssd_atomic_eviction_log,
+    true,
+    "Use durable 16 KiB atomic writes for the SSD eviction log when supported");
+
+DEFINE_bool(
     velox_ssd_verify_write,
     false,
     "Read back data after writing to SSD");

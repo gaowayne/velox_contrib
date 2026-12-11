@@ -129,6 +129,17 @@ class LocalWriteFile final : public WriteFile {
   void write(const std::vector<iovec>& iovecs, int64_t offset, int64_t length)
       final;
 
+  /// Probes this inode and switches this dedicated fd to O_DIRECT if an
+  /// atomic write of 'unit' bytes from a unit-aligned buffer is supported.
+  bool tryEnableAtomicWrites(uint32_t unit);
+
+  /// Writes one naturally aligned unit with torn-write protection and O_SYNC
+  /// completion semantics. Returns false only for an unsupported syscall or
+  /// operation; never retries a short write as smaller writes.
+  [[nodiscard]] bool tryWriteAtomicDurable(const iovec& buffer, int64_t offset);
+
+  static void syncParentDirectory(std::string_view path);
+
   void truncate(int64_t newSize) final;
 
   void flush() final;
@@ -153,6 +164,7 @@ class LocalWriteFile final : public WriteFile {
   int32_t fd_{-1};
   std::string path_;
   uint64_t size_{0};
+  uint32_t atomicUnit_{0};
   std::unordered_map<std::string, std::string> attributes_{};
   bool closed_{false};
 };

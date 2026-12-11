@@ -6,6 +6,7 @@ Testing Tools
     :maxdepth: 1
 
     testing/cache-fuzzer
+    testing/ssd-eviction-log
     testing/expression-fuzzer
     testing/fuzzer
     testing/join-fuzzer

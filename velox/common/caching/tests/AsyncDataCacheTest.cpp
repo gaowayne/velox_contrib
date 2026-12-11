@@ -1373,7 +1373,7 @@ TEST_P(AsyncDataCacheTest, shutdown) {
     loadLoop(0, 16 * kSsdBytes);
     ASSERT_EQ(cache_->ssdCache()->stats().checkpointsWritten, 0);
     ASSERT_GT(cache_->ssdCache()->stats().regionsEvicted, 0);
-    ASSERT_GT(ssdCacheHelper_->totalEvictionLogFilesSize(), 0);
+    ASSERT_GT(ssdCacheHelper_->numLoggedRegions(), 0);
 
     // Shutdown cache.
     if (!asyncShutdown) {
@@ -1398,8 +1398,8 @@ TEST_P(AsyncDataCacheTest, shutdown) {
       // No new data has been written after shutdown.
       ASSERT_EQ(bytesWrittenBeforeShutdown, bytesWrittenAfterShutdown);
     }
-    // Eviction log files have been truncated.
-    ASSERT_EQ(ssdCacheHelper_->totalEvictionLogFilesSize(), 0);
+    // The durable checkpoint starts a fresh eviction bitmap.
+    ASSERT_EQ(ssdCacheHelper_->numLoggedRegions(), 0);
 
     // Shutdown again making sure no issue is triggered.
     cache_->ssdCache()->shutdown();

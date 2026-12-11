@@ -31,13 +31,14 @@
 #include <glog/logging.h>
 
 #include <folly/Conv.h>
+#include <folly/ScopeGuard.h>
 #include <folly/portability/SysUio.h>
 
 #include "velox/common/memory/Allocation.h"
 
-#ifdef linux
+#ifdef __linux__
 #include <linux/fs.h>
-#endif // linux
+#endif
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 
@@ -484,9 +485,106 @@ void LocalWriteFile::truncate(int64_t newSize) {
   size_ = newSize;
 }
 
+bool LocalWriteFile::tryEnableAtomicWrites(uint32_t unit) {
+  checkNotClosed(closed_);
+  VELOX_CHECK(unit != 0 && (unit & (unit - 1)) == 0);
+#ifdef VELOX_HAVE_LINUX_ATOMIC_WRITE
+  struct statx st{};
+  constexpr auto mask = STATX_WRITE_ATOMIC | STATX_DIOALIGN;
+  if (::statx(fd_, "", AT_EMPTY_PATH, mask, &st) != 0) {
+    const int err = errno;
+    if (err == ENOSYS || err == EOPNOTSUPP || err == EINVAL) {
+      return false;
+    }
+    VELOX_FAIL("statx failed for {}: {}", path_, folly::errnoStr(err));
+  }
+  if ((st.stx_mask & mask) != mask ||
+      !(st.stx_attributes_mask & st.stx_attributes & STATX_ATTR_WRITE_ATOMIC) ||
+      !st.stx_atomic_write_unit_min || unit < st.stx_atomic_write_unit_min ||
+      unit > st.stx_atomic_write_unit_max ||
+      !st.stx_atomic_write_segments_max || !st.stx_dio_mem_align ||
+      unit % st.stx_dio_mem_align || !st.stx_dio_offset_align ||
+      unit % st.stx_dio_offset_align) {
+    return false;
+  }
+  const int flags = ::fcntl(fd_, F_GETFL);
+  VELOX_CHECK_GE(
+      flags, 0, "F_GETFL failed for {}: {}", path_, folly::errnoStr(errno));
+  if (::fcntl(fd_, F_SETFL, flags | O_DIRECT) != 0) {
+    const int err = errno;
+    if (err == EINVAL || err == EOPNOTSUPP) {
+      return false;
+    }
+    VELOX_FAIL(
+        "Setting O_DIRECT failed for {}: {}", path_, folly::errnoStr(err));
+  }
+  atomicUnit_ = unit;
+  return true;
+#else
+  return false;
+#endif
+}
+
+bool LocalWriteFile::tryWriteAtomicDurable(
+    const iovec& buffer,
+    int64_t offset) {
+  checkNotClosed(closed_);
+  VELOX_CHECK_NE(atomicUnit_, 0);
+  VELOX_CHECK_EQ(buffer.iov_len, atomicUnit_);
+  VELOX_CHECK_GE(offset, 0);
+  VELOX_CHECK_EQ(offset % atomicUnit_, 0);
+  VELOX_CHECK_EQ(reinterpret_cast<uintptr_t>(buffer.iov_base) % atomicUnit_, 0);
+#ifdef VELOX_HAVE_LINUX_ATOMIC_WRITE
+  ssize_t written;
+  do {
+    written = ::pwritev2(fd_, &buffer, 1, offset, RWF_ATOMIC | RWF_SYNC);
+  } while (written < 0 && errno == EINTR);
+  if (written < 0 && (errno == EOPNOTSUPP || errno == ENOSYS)) {
+    return false;
+  }
+  VELOX_CHECK_GE(
+      written,
+      0,
+      "Atomic write to {} failed: {}",
+      path_,
+      folly::errnoStr(errno));
+  VELOX_CHECK_EQ(written, atomicUnit_, "Short atomic write to {}", path_);
+  size_ = std::max<uint64_t>(size_, offset + written);
+  return true;
+#else
+  VELOX_UNSUPPORTED("Atomic writes were not available at build time");
+#endif
+}
+
+void LocalWriteFile::syncParentDirectory(std::string_view path) {
+  const auto parent = fs::path(path).parent_path();
+  const int fd = ::open(
+      parent.empty() ? "." : parent.c_str(),
+      O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  VELOX_CHECK_GE(
+      fd,
+      0,
+      "Opening directory for {} failed: {}",
+      path,
+      folly::errnoStr(errno));
+  SCOPE_EXIT {
+    ::close(fd);
+  };
+  const int rc = ::fsync(fd);
+  VELOX_CHECK_EQ(
+      rc,
+      0,
+      "Syncing directory for {} failed: {}",
+      path,
+      folly::errnoStr(errno));
+}
+
 void LocalWriteFile::flush() {
   checkNotClosed(closed_);
-  const auto ret = ::fsync(fd_);
+  int ret;
+  do {
+    ret = ::fsync(fd_);
+  } while (ret < 0 && errno == EINTR);
   VELOX_CHECK_EQ(
       ret,
       0,

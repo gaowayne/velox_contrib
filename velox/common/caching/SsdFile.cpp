@@ -16,12 +16,14 @@
 
 #include "velox/common/caching/SsdFile.h"
 
+#include <folly/Random.h>
 #include <folly/portability/SysUio.h>
 #include "velox/common/base/AsyncSource.h"
 #include "velox/common/base/Crc.h"
 #include "velox/common/base/SuccinctPrinter.h"
 #include "velox/common/caching/FileIds.h"
 #include "velox/common/caching/SsdCache.h"
+#include "velox/common/file/LocalFile.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/common/process/TraceContext.h"
 
@@ -35,6 +37,7 @@
 #include <numeric>
 
 DECLARE_bool(velox_ssd_odirect);
+DECLARE_bool(velox_ssd_atomic_eviction_log);
 DECLARE_bool(velox_ssd_verify_write);
 
 namespace facebook::velox::cache {
@@ -105,7 +108,8 @@ std::string SsdPin::toString() const {
 }
 
 SsdFile::SsdFile(const Config& config)
-    : fileName_(config.fileName),
+    // Isolate the data as well as both recovery files from legacy writers.
+    : fileName_(config.fileName + ".v2"),
       maxRegions_(config.maxRegions),
       disableFileCow_(config.disableFileCow),
       checksumEnabled_(config.checksumEnabled),
@@ -126,9 +130,6 @@ SsdFile::SsdFile(const Config& config)
   const uint64_t size = writeFile_->size();
   numRegions_ = std::min<int32_t>(size / kRegionSize, maxRegions_);
   fileSize_ = numRegions_ * kRegionSize;
-  if ((size % kRegionSize > 0) || (size > numRegions_ * kRegionSize)) {
-    writeFile_->truncate(fileSize_);
-  }
   // The existing regions in the file are writable.
   writableRegions_.resize(numRegions_);
   std::iota(writableRegions_.begin(), writableRegions_.end(), 0);
@@ -139,11 +140,13 @@ SsdFile::SsdFile(const Config& config)
   if (checkpointEnabled()) {
     initializeCheckpoint();
   } else {
+    if (disableFileCow_) {
+      disableFileCow();
+    }
     removeStaleRecoveryFiles();
   }
-
-  if (disableFileCow_) {
-    disableFileCow();
+  if (size != fileSize_) {
+    writeFile_->truncate(fileSize_);
   }
 }
 
@@ -258,6 +261,9 @@ std::optional<std::pair<uint64_t, int32_t>> SsdFile::getSpace(
     int32_t begin) {
   int32_t next = begin;
   std::lock_guard<std::shared_mutex> l(mutex_);
+  if (state_.load() == State::kCheckpointError) {
+    return std::nullopt;
+  }
   for (;;) {
     if (writableRegions_.empty()) {
       if (!growOrEvictLocked()) {
@@ -296,6 +302,9 @@ std::optional<std::pair<uint64_t, int32_t>> SsdFile::getSpace(
 
 bool SsdFile::growOrEvictLocked() {
   process::TraceContext trace("SsdFile::growOrEvictLocked");
+  if (state_.load() == State::kCheckpointError) {
+    return false;
+  }
   if (numRegions_ < maxRegions_) {
     const auto newSize = (numRegions_ + 1) * kRegionSize;
     try {
@@ -335,7 +344,9 @@ bool SsdFile::growOrEvictLocked() {
     return false;
   }
 
-  logEviction(candidates);
+  if (!logEviction(candidates)) {
+    return false;
+  }
   clearRegionEntriesLocked(candidates);
   stats_.regionsEvicted += candidates.size();
   writableRegions_ = candidates;
@@ -367,10 +378,10 @@ void SsdFile::clearRegionEntriesLocked(const std::vector<int32_t>& regions) {
 void SsdFile::write(std::vector<CachePin>& pins) {
   process::TraceContext trace("SsdFile::write");
 
-  if (state_.load() == State::kNoSpace) {
+  if (state_.load() != State::kActive) {
     ++stats_.writeSsdDropped;
     VELOX_SSD_CACHE_LOG_EVERY_MS(WARNING, 10'000)
-        << "SSD file write is dropped in no space state.";
+        << "SSD file write dropped in state " << stateString(state_.load());
     return;
   }
 
@@ -501,7 +512,8 @@ bool SsdFile::write(
     ++stats_.writeSsdErrors;
 
     if (err == ENOSPC) {
-      if (state_.exchange(State::kNoSpace) != State::kNoSpace) {
+      auto expected = State::kActive;
+      if (state_.compare_exchange_strong(expected, State::kNoSpace)) {
         VELOX_SSD_CACHE_LOG(WARNING)
             << "State of cache file " << fileName_ << " transits to "
             << stateString(State::kNoSpace);
@@ -593,6 +605,18 @@ void SsdFile::updateStats(SsdCacheStats& stats) const {
 
 void SsdFile::clear() {
   std::lock_guard<std::shared_mutex> l(mutex_);
+  if (checkpointEnabled()) {
+    std::vector<int32_t> regions(numRegions_);
+    std::iota(regions.begin(), regions.end(), 0);
+    VELOX_CHECK(
+        logEviction(regions),
+        "Cannot clear {} before durable eviction",
+        fileName_);
+  }
+  resetEntriesLocked();
+}
+
+void SsdFile::resetEntriesLocked() {
   entries_.clear();
   std::fill(regionSizes_.begin(), regionSizes_.end(), 0);
   std::fill(erasedRegionSizes_.begin(), erasedRegionSizes_.end(), 0);
@@ -650,9 +674,12 @@ bool SsdFile::removeFileEntries(
       toFree.push_back(region);
     }
   }
-  if (toFree.size() > 0) {
+  stats_.entriesAgedOut += entriesAgedOut;
+  if (!toFree.empty()) {
     VELOX_CHECK(!suspended_);
-    logEviction(toFree);
+    if (!logEviction(toFree)) {
+      return false;
+    }
     clearRegionEntriesLocked(toFree);
     writableRegions_.reserve(
         std::min<size_t>(writableRegions_.size() + toFree.size(), numRegions_));
@@ -667,7 +694,6 @@ bool SsdFile::removeFileEntries(
     }
   }
 
-  stats_.entriesAgedOut += entriesAgedOut;
   stats_.regionsAgedOut += toFree.size();
   stats_.regionsEvicted += toFree.size();
   VELOX_SSD_CACHE_LOG(INFO)
@@ -678,36 +704,42 @@ bool SsdFile::removeFileEntries(
   return true;
 }
 
-void SsdFile::logEviction(std::vector<int32_t>& regions) {
+bool SsdFile::logEviction(const std::vector<int32_t>& regions) {
   if (!checkpointEnabled()) {
-    return;
+    return true;
   }
-  const auto length = regions.size() * sizeof(regions[0]);
-  const std::vector<iovec> iovecs = {{regions.data(), length}};
+  if (state_.load() == State::kCheckpointError) {
+    return false;
+  }
   try {
-    evictLogWriteFile_->write(iovecs, 0, static_cast<int64_t>(length));
+    evictionLog_->invalidate(regions);
+    return true;
   } catch (const std::exception& e) {
     ++stats_.writeSsdErrors;
-    VELOX_SSD_CACHE_LOG(ERROR) << "Failed to log eviction: " << e.what();
+    VELOX_SSD_CACHE_LOG(ERROR)
+        << "Cannot reuse regions of " << fileName_ << ": " << e.what();
+    return false;
   }
 }
 
 void SsdFile::deleteCheckpoint(bool keepLog) {
-  if (checkpointDeleted_) {
+  std::lock_guard<std::shared_mutex> l(mutex_);
+  deleteCheckpointLocked(keepLog);
+}
+
+void SsdFile::deleteCheckpointLocked(bool keepLog) {
+  if (!checkpointEnabled()) {
     return;
   }
-
-  if (evictLogWriteFile_ != nullptr) {
-    if (keepLog) {
-      truncateFile(evictLogWriteFile_.get());
-    } else {
-      deleteFile(std::move(evictLogWriteFile_));
-    }
+  truncateFile(checkpointWriteFile_.get());
+  if (keepLog) {
+    evictionLog_->initializeEmpty();
+    return;
   }
-
-  if (checkpointWriteFile_ != nullptr) {
-    deleteFile(std::move(checkpointWriteFile_));
-  }
+  checkpointIntervalBytes_ = 0;
+  evictionLog_.reset();
+  deleteFile(std::move(checkpointWriteFile_));
+  deleteFile(std::move(evictLogWriteFile_));
 }
 
 void SsdFile::truncateFile(WriteFile* file) {
@@ -735,22 +767,16 @@ void SsdFile::deleteFile(std::unique_ptr<WriteFile> file) {
 void SsdFile::removeStaleRecoveryFiles() {
   const auto checkpointPath = checkpointFilePath();
   if (fs_->exists(checkpointPath)) {
-    try {
-      fs_->remove(checkpointPath);
-    } catch (const std::exception& e) {
-      VELOX_SSD_CACHE_LOG(WARNING) << "Failed to remove stale checkpoint file "
-                                   << checkpointPath << ": " << e.what();
-    }
+    filesystems::FileOptions options;
+    options.shouldThrowOnFileAlreadyExists = false;
+    auto file = fs_->openFileForWrite(checkpointPath, options);
+    truncateFile(file.get());
+    file->close();
+    fs_->remove(checkpointPath);
   }
   const auto logPath = evictLogFilePath();
   if (fs_->exists(logPath)) {
-    try {
-      fs_->remove(logPath);
-    } catch (const std::exception& e) {
-      VELOX_SSD_CACHE_LOG(WARNING)
-          << "Failed to remove stale eviction log file " << logPath << ": "
-          << e.what();
-    }
+    fs_->remove(logPath);
   }
 }
 
@@ -758,8 +784,13 @@ void SsdFile::checkpointError(int32_t rc, const std::string& error) {
   VELOX_SSD_CACHE_LOG(ERROR)
       << error << " with rc=" << rc
       << ", deleting checkpoint and continuing with checkpointing off";
-  deleteCheckpoint();
-  checkpointIntervalBytes_ = 0;
+  try {
+    deleteCheckpointLocked(false);
+  } catch (const std::exception& e) {
+    state_.store(State::kCheckpointError);
+    VELOX_SSD_CACHE_LOG(ERROR) << "Cannot retire checkpoint for " << fileName_
+                               << "; disabling SSD writes: " << e.what();
+  }
 }
 
 void SsdFile::allocateCheckpointBuffer() {
@@ -824,9 +855,10 @@ void SsdFile::checkpoint(bool force) {
       << " checkpointIntervalBytes: "
       << succinctBytes(checkpointIntervalBytes_);
 
-  checkpointDeleted_ = false;
   bytesAfterCheckpoint_ = 0;
   try {
+    const SsdEvictionLog::Epoch epoch{
+        folly::Random::secureRand64(), folly::Random::secureRand64()};
     // We schedule the potentially long fsync of the cache file on another
     // thread of the cache write executor, if available. If there is none, we do
     // the sync on this thread at the end.
@@ -842,6 +874,7 @@ void SsdFile::checkpoint(bool force) {
       truncateFile(checkpointWriteFile_.get());
       // The checkpoint state file contains:
       // int32_t The 4 bytes of checkpoint version,
+      // 16-byte epoch shared with the eviction log,
       // int32_t maxRegions,
       // int32_t numRegions,
       // regionScores from the 'tracker_',
@@ -853,8 +886,8 @@ void SsdFile::checkpoint(bool force) {
       SCOPE_EXIT {
         freeCheckpointBuffer();
       };
-      const auto version = checkpointVersion();
       appendToCheckpointBuffer(checkpointVersion());
+      appendToCheckpointBuffer(epoch);
       appendToCheckpointBuffer(maxRegions_);
       appendToCheckpointBuffer(numRegions_);
 
@@ -891,29 +924,22 @@ void SsdFile::checkpoint(bool force) {
 
       appendToCheckpointBuffer(kCheckpointEndMarker);
       flushCheckpointFile();
-      ++stats_.checkpointsWritten;
     } catch (const std::exception& e) {
-      ++stats_.writeCheckpointErrors;
-      VELOX_SSD_CACHE_LOG(ERROR) << "Error in writing cehckpoint: " << e.what();
+      VELOX_SSD_CACHE_LOG(ERROR) << "Error writing checkpoint: " << e.what();
       fileSync->close();
       std::rethrow_exception(std::current_exception());
     }
 
-    // NOTE: we shall truncate eviction log after checkpoint file sync
-    // completes so that we never recover from an old checkpoint file without
-    // log evictions. The latter might lead to data consistent issue.
-    VELOX_CHECK_NOT_NULL(evictLogWriteFile_);
-    evictLogWriteFile_->truncate(0);
-    evictLogWriteFile_->flush();
+    // A crash before this commit leaves a mismatched epoch, never an old
+    // checkpoint paired with an empty set of invalidations.
+    evictionLog_->checkpoint(epoch);
+    ++stats_.checkpointsWritten;
 
     VELOX_SSD_CACHE_LOG(INFO)
         << "Checkpoint persisted with " << entries_.size() << " cache entries";
   } catch (const std::exception& e) {
-    try {
-      checkpointError(-1, e.what());
-    } catch (const std::exception&) {
-    }
-    // Ignore nested exception.
+    ++stats_.writeCheckpointErrors;
+    checkpointError(-1, e.what());
   }
 }
 
@@ -924,6 +950,8 @@ std::string SsdFile::stateString(State state) {
       return "Active";
     case State::kNoSpace:
       return "NoSpace";
+    case State::kCheckpointError:
+      return "CheckpointError";
     default:
       return fmt::format("UNKNOWN: {}", static_cast<uint8_t>(state));
   }
@@ -948,10 +976,7 @@ void SsdFile::initializeCheckpoint() {
         fs_->openFileForWrite(checkpointPath, writeFileOptions);
   } catch (const std::exception& e) {
     ++stats_.writeCheckpointErrors;
-    VELOX_SSD_CACHE_LOG(ERROR) << fmt::format(
-        "Could not initilize checkpoint file {} for writing: {}: ",
-        checkpointPath,
-        e.what());
+    VELOX_FAIL("Cannot open checkpoint {}: {}", checkpointPath, e.what());
   }
 
   const auto logPath = evictLogFilePath();
@@ -963,18 +988,37 @@ void SsdFile::initializeCheckpoint() {
     VELOX_FAIL("Could not open evict log {}: {}", logPath, e.what());
   }
 
-  try {
-    readCheckpoint();
-  } catch (const std::exception& e) {
-    ++stats_.readCheckpointErrors;
+  if (disableFileCow_) {
+    disableFileCow();
+  }
+  LocalWriteFile::syncParentDirectory(fs_->extractPath(logPath));
+  evictionLog_ = std::make_unique<SsdEvictionLog>(
+      *evictLogWriteFile_,
+      shardId_,
+      maxRegions_,
+      FLAGS_velox_ssd_atomic_eviction_log);
+  bool recovered = false;
+  if (checkpointWriteFile_->size() != 0) {
     try {
+      readCheckpoint();
+      recovered = true;
+    } catch (const std::exception& e) {
+      ++stats_.readCheckpointErrors;
       VELOX_SSD_CACHE_LOG(ERROR) << "Error recovering from checkpoint "
                                  << e.what() << ": Starting without checkpoint";
-      entries_.clear();
-      deleteCheckpoint(true);
-    } catch (const std::exception&) {
     }
+  } else {
+    ++stats_.openCheckpointErrors;
   }
+  if (!recovered) {
+    // Retire the snapshot before changing the evidence it relies on.
+    deleteCheckpointLocked(true);
+    numRegions_ = fileSize_ / kRegionSize;
+    resetEntriesLocked();
+  }
+  VELOX_SSD_CACHE_LOG(INFO)
+      << "Eviction log " << logPath << ": "
+      << (evictionLog_->usesAtomicWrites() ? "atomic-direct" : "dual-slot");
 }
 
 uint32_t SsdFile::checksumEntry(const AsyncDataCacheEntry& entry) const {
@@ -1070,34 +1114,33 @@ void SsdFile::readCheckpoint() {
         std::move(checkpointReadFile),
         kCheckpointReadBufferSize,
         memory::memoryManager()->cachePool());
-  } catch (std::exception& e) {
+  } catch (const std::exception&) {
     ++stats_.openCheckpointErrors;
-    // Either the checkpoint file is corrupted or the file is just created, we
-    // can start here and the writer threads will create the checkpoint file
-    // later on flush
-    VELOX_SSD_CACHE_LOG(WARNING) << fmt::format(
-        "Error opening checkpoint file {}: Starting without checkpoint",
-        e.what());
-    return;
+    throw;
   }
 
   const auto versionMagic = readString(stream.get(), 4);
+  VELOX_CHECK(
+      versionMagic == "CPT3" || versionMagic == "CPT4",
+      "Unknown SSD checkpoint format");
   const auto checkpoinHasChecksum =
       isChecksumEnabledOnCheckpointVersion(versionMagic);
   if (checksumEnabled_ && !checkpoinHasChecksum) {
-    VELOX_SSD_CACHE_LOG(WARNING) << fmt::format(
-        "Starting shard {} without checkpoint: checksum is enabled but the checkpoint was made without checksum, so skip the checkpoint recovery, checkpoint file {}",
-        shardId_,
-        checkpointPath);
-    return;
+    VELOX_FAIL(
+        "SSD checkpoint {} lacks required data checksums", checkpointPath);
   }
 
+  const auto epoch = readNumber<SsdEvictionLog::Epoch>(stream.get());
+  auto log = fs_->openFileForRead(evictLogFilePath());
+  evictionLog_->recover(*log, epoch);
   const auto maxRegions = readNumber<int32_t>(stream.get());
   VELOX_CHECK_EQ(
       maxRegions,
       maxRegions_,
       "Trying to start from checkpoint with a different capacity");
   numRegions_ = readNumber<int32_t>(stream.get());
+  VELOX_CHECK_GE(numRegions_, 0);
+  VELOX_CHECK_LE(numRegions_, fileSize_ / kRegionSize);
 
   const auto scores = readVector<double>(stream.get(), maxRegions_);
   std::unordered_map<uint64_t, StringIdLease> idMap;
@@ -1109,21 +1152,6 @@ void SsdFile::readCheckpoint() {
     const auto length = readNumber<int32_t>(stream.get());
     const auto name = readString(stream.get(), length);
     idMap[id] = StringIdLease(fileIds(), id, name);
-  }
-
-  const auto logPath = evictLogFilePath();
-  const auto evictLogReadFile = fs_->openFileForRead(logPath);
-  const auto logSize = evictLogReadFile->size();
-  std::vector<uint32_t> evicted(logSize / sizeof(uint32_t));
-  try {
-    evictLogReadFile->pread(0, logSize, evicted.data());
-  } catch (const std::exception& e) {
-    ++stats_.readCheckpointErrors;
-    VELOX_FAIL("Failed to read eviction log: {}", e.what());
-  }
-  std::unordered_set<uint32_t> evictedMap;
-  for (auto region : evicted) {
-    evictedMap.insert(region);
   }
 
   std::vector<uint32_t> regionCacheSizes(numRegions_, 0);
@@ -1140,8 +1168,10 @@ void SsdFile::readCheckpoint() {
     }
     const auto run = SsdRun(fileBits, checksum);
     const auto region = regionIndex(run.offset());
+    VELOX_CHECK_LT(region, numRegions_);
+    VELOX_CHECK_LE(regionOffset(run.offset()) + run.size(), kRegionSize);
     // Check that the recovered entry does not fall in an evicted region.
-    if (evictedMap.find(region) != evictedMap.end()) {
+    if (evictionLog_->contains(region)) {
       continue;
     }
     // The file may have a different id on restore.
@@ -1173,8 +1203,10 @@ void SsdFile::readCheckpoint() {
   VELOX_CHECK_EQ(scores.size(), tracker_.regionScores().size());
   // Set the writable regions by deduplicated evicted regions.
   writableRegions_.clear();
-  for (auto region : evictedMap) {
-    writableRegions_.push_back(region);
+  for (int32_t region = 0; region < numRegions_; ++region) {
+    if (evictionLog_->contains(region)) {
+      writableRegions_.push_back(region);
+    }
   }
   tracker_.setRegionScores(scores);
 
